@@ -1,22 +1,13 @@
 export function setup(ctx) {
-  // 기본 원/달러 환율 (원하는 환율로 수정 가능)
-  const USD_TO_KRW = 1400;
+  const DEFAULT_USD_TO_KRW = 1325;
+  const API_KEY_STORAGE = "spindle_or_api_key_local";
+  const RECEIPT_STORAGE = "spindle_chat_receipts_v3";
+  const FX_CACHE_STORAGE = "spindle_fx_usd_krw_v1";
 
-  // 스트리밍 중 cost 미포함 시 fallback 단가 (1M 토큰당 USD 기준)
-  const FALLBACK_PRICING = {
-    "gemini-4-argon": { input: 4.0, cached: 0.2, output: 20.0 },
-    "gemini-3-flash": { input: 0.5, cached: 0.05, output: 3.0 },
-    "gemini-3.7-flash": { input: 0.5, cached: 0.05, output: 3.0 }
-  };
-
-  // 메시지 텍스트 해시 또는 순서 기반 영수증 저장소 (localStorage 영구 보관)
-  const STORAGE_KEY = "spindle_chat_receipts_v1";
   let receiptStore = {};
   try {
-    receiptStore = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
-  } catch (_) {
-    receiptStore = {};
-  }
+    receiptStore = JSON.parse(localStorage.getItem(RECEIPT_STORAGE) || "{}");
+  } catch (_) {}
 
   function saveStore() {
     try {
@@ -24,8 +15,72 @@ export function setup(ctx) {
       if (keys.length > 300) {
         keys.slice(0, keys.length - 300).forEach((k) => delete receiptStore[k]);
       }
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(receiptStore));
+      localStorage.setItem(RECEIPT_STORAGE, JSON.stringify(receiptStore));
     } catch (_) {}
+  }
+
+  function getSavedApiKey() {
+    try {
+      return (localStorage.getItem(API_KEY_STORAGE) || "").trim();
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function setSavedApiKey(key) {
+    try {
+      localStorage.setItem(API_KEY_STORAGE, (key || "").trim());
+    } catch (_) {}
+  }
+
+  // 실시간 USD -> KRW 환율 조회 (1시간 캐시 + 이중 무료 API 백업)
+  async function getLiveUsdToKrw() {
+    try {
+      const cached = JSON.parse(localStorage.getItem(FX_CACHE_STORAGE) || "null");
+      if (cached && cached.rate && Date.now() - cached.ts < 3600 * 1000) {
+        return { rate: cached.rate, isLive: true };
+      }
+    } catch (_) {}
+
+    // 1순위: open.er-api.com (무료, 키 불필요)
+    try {
+      const res = await fetch("https://open.er-api.com/v6/latest/USD");
+      if (res.ok) {
+        const json = await res.json();
+        const rate = json?.rates?.KRW;
+        if (typeof rate === "number" && rate > 500) {
+          localStorage.setItem(
+            FX_CACHE_STORAGE,
+            JSON.stringify({ rate, ts: Date.now() })
+          );
+          return { rate, isLive: true };
+        }
+      }
+    } catch (_) {}
+
+    // 2순위 백업: Frankfurter ECB 환율 API (무료, 키 불필요)
+    try {
+      const res = await fetch("https://api.frankfurter.app/latest?from=USD&to=KRW");
+      if (res.ok) {
+        const json = await res.json();
+        const rate = json?.rates?.KRW;
+        if (typeof rate === "number" && rate > 500) {
+          localStorage.setItem(
+            FX_CACHE_STORAGE,
+            JSON.stringify({ rate, ts: Date.now() })
+          );
+          return { rate, isLive: true };
+        }
+      }
+    } catch (_) {}
+
+    // 오프라인 fallback: 마지막 저장값 또는 기본값
+    try {
+      const cached = JSON.parse(localStorage.getItem(FX_CACHE_STORAGE) || "null");
+      if (cached && cached.rate) return { rate: cached.rate, isLive: false };
+    } catch (_) {}
+
+    return { rate: DEFAULT_USD_TO_KRW, isLive: false };
   }
 
   function makeContentKey(text) {
@@ -38,159 +93,127 @@ export function setup(ctx) {
     return "msg_" + Math.abs(hash);
   }
 
-  function calculateFallbackCost(model, promptTokens, cachedTokens, completionTokens) {
-    const lower = (model || "").toLowerCase();
-    let rate = { input: 4.0, cached: 0.2, output: 20.0 };
-    for (const [key, val] of Object.entries(FALLBACK_PRICING)) {
-      if (lower.includes(key)) {
-        rate = val;
-        break;
-      }
+  async function fetchLatestOpenRouterUsage() {
+    const apiKey = getSavedApiKey();
+    if (!apiKey) return { error: "NO_KEY" };
+
+    try {
+      const res = await fetch("https://openrouter.ai/api/v1/activity", {
+        headers: {
+          Authorization: `Bearer ${apiKey}`
+        }
+      });
+      if (!res.ok) return { error: `HTTP_${res.status}` };
+      const json = await res.json();
+      const list = json.data || [];
+      if (list.length === 0) return { error: "EMPTY" };
+
+      const latest = list[0];
+      return {
+        model: latest.model || "Unknown Model",
+        promptTokens: latest.prompt_tokens || 0,
+        cachedTokens: latest.cached_tokens || 0,
+        completionTokens: latest.completion_tokens || 0,
+        reasoningTokens: latest.reasoning_tokens || 0,
+        usdCost: typeof latest.usage === "number" ? latest.usage : 0,
+        isExact: true,
+        timestamp: Date.now()
+      };
+    } catch (err) {
+      return { error: "NETWORK" };
     }
-    const uncachedInput = Math.max(0, promptTokens - cachedTokens);
-    const inputCost = (uncachedInput / 1_000_000) * rate.input;
-    const cacheCost = (cachedTokens / 1_000_000) * rate.cached;
-    const outputCost = (completionTokens / 1_000_000) * rate.output;
-    return inputCost + cacheCost + outputCost;
   }
 
-  // OpenRouter API 응답 가로채기 (실제 usage 및 cost 추출)
-  const originalFetch = window.fetch;
-  if (!window.__spindleReceiptFetchHooked) {
-    window.__spindleReceiptFetchHooked = true;
-
-    window.fetch = async function (...args) {
-      const response = await originalFetch.apply(this, args);
-      try {
-        const url = typeof args[0] === "string" ? args[0] : args[0]?.url || "";
-        if (!url.includes("openrouter") && !url.includes("chat/completions")) {
-          return response;
-        }
-
-        const reqInit = args[1] || {};
-        let reqModel = "";
-        if (typeof reqInit.body === "string") {
-          try {
-            const parsedReq = JSON.parse(reqInit.body);
-            reqModel = parsedReq.model || "";
-          } catch (_) {}
-        }
-
-        const cloned = response.clone();
-        const contentType = cloned.headers.get("content-type") || "";
-
-        if (contentType.includes("text/event-stream") && cloned.body) {
-          const reader = cloned.body.getReader();
-          const decoder = new TextDecoder("utf-8");
-          let accumulatedText = "";
-          let lastUsage = null;
-          let finalModel = reqModel;
-          let genId = "";
-
-          (async () => {
-            let buffer = "";
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              buffer += decoder.decode(value, { stream: true });
-              const lines = buffer.split("\n");
-              buffer = lines.pop() || "";
-
-              for (const line of lines) {
-                const trimmed = line.trim();
-                if (!trimmed.startsWith("data:") || trimmed === "data: [DONE]") continue;
-                try {
-                  const json = JSON.parse(trimmed.slice(5).trim());
-                  if (json.id) genId = json.id;
-                  if (json.model) finalModel = json.model;
-                  const delta = json.choices?.[0]?.delta?.content;
-                  if (delta) accumulatedText += delta;
-                  if (json.usage) lastUsage = json.usage;
-                } catch (_) {}
-              }
-            }
-
-            if (accumulatedText && lastUsage) {
-              const promptTokens = lastUsage.prompt_tokens || 0;
-              const completionTokens = lastUsage.completion_tokens || 0;
-              const cachedTokens =
-                lastUsage.prompt_tokens_details?.cached_tokens ||
-                lastUsage.cached_tokens ||
-                0;
-              const reasoningTokens =
-                lastUsage.completion_tokens_details?.reasoning_tokens || 0;
-
-              let usdCost =
-                typeof lastUsage.cost === "number"
-                  ? lastUsage.cost
-                  : calculateFallbackCost(
-                      finalModel,
-                      promptTokens,
-                      cachedTokens,
-                      completionTokens
-                    );
-
-              const key = makeContentKey(accumulatedText);
-              receiptStore[key] = {
-                model: finalModel || "Unknown Model",
-                promptTokens,
-                cachedTokens,
-                completionTokens,
-                reasoningTokens,
-                usdCost,
-                isExact: typeof lastUsage.cost === "number",
-                genId,
-                timestamp: Date.now()
-              };
-              saveStore();
-            }
-          })();
-        } else if (contentType.includes("application/json")) {
-          cloned.json().then((json) => {
-            const text = json.choices?.[0]?.message?.content || "";
-            if (text && json.usage) {
-              const promptTokens = json.usage.prompt_tokens || 0;
-              const completionTokens = json.usage.completion_tokens || 0;
-              const cachedTokens =
-                json.usage.prompt_tokens_details?.cached_tokens || 0;
-              const reasoningTokens =
-                json.usage.completion_tokens_details?.reasoning_tokens || 0;
-              const finalModel = json.model || reqModel;
-              const usdCost =
-                typeof json.usage.cost === "number"
-                  ? json.usage.cost
-                  : calculateFallbackCost(
-                      finalModel,
-                      promptTokens,
-                      cachedTokens,
-                      completionTokens
-                    );
-
-              receiptStore[makeContentKey(text)] = {
-                model: finalModel || "Unknown Model",
-                promptTokens,
-                cachedTokens,
-                completionTokens,
-                reasoningTokens,
-                usdCost,
-                isExact: typeof json.usage.cost === "number",
-                timestamp: Date.now()
-              };
-              saveStore();
-            }
-          }).catch(() => {});
-        }
-      } catch (_) {}
-      return response;
-    };
-  }
-
-  // 영수증 팝업 모달 표시
-  function openReceiptModal(data) {
+  function openReceiptModal(data, status = "READY", onRefresh = null, fxInfo = null) {
     const existing = document.getElementById("spindle-receipt-modal");
     if (existing) existing.remove();
 
-    const krwValue = Math.round(data.usdCost * USD_TO_KRW);
+    const modal = document.createElement("div");
+    modal.id = "spindle-receipt-modal";
+    modal.setAttribute(
+      "style",
+      [
+        "position: fixed !important",
+        "inset: 0 !important",
+        "width: 100vw !important",
+        "height: 100vh !important",
+        "background: rgba(10, 10, 14, 0.82) !important",
+        "backdrop-filter: blur(8px) !important",
+        "z-index: 2147483647 !important",
+        "display: flex !important",
+        "align-items: center !important",
+        "justify-content: center !important",
+        "padding: 20px !important",
+        "box-sizing: border-box !important",
+        "pointer-events: auto !important"
+      ].join(";")
+    );
+
+    const hasKey = Boolean(getSavedApiKey());
+
+    if (status === "LOADING") {
+      modal.innerHTML = `
+        <div style="
+          width:100%; max-width:320px; background:#1b1a22; border:1px solid rgba(255,255,255,0.1);
+          border-radius:18px; padding:28px 20px; color:#f3f4f6; text-align:center;
+          font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        ">
+          <div style="font-size:15px; font-weight:600; margin-bottom:6px;">정산 내역 및 환율 조회 중...</div>
+          <div style="font-size:12px; color:#9ca3af;">잠시만 기다려 주세요</div>
+        </div>
+      `;
+      document.documentElement.appendChild(modal);
+      return;
+    }
+
+    if (!hasKey || status === "SETUP_KEY") {
+      modal.innerHTML = `
+        <div style="
+          width: 100%; max-width: 340px; background: #1b1a22;
+          border: 1px solid rgba(168, 85, 247, 0.35); border-radius: 18px;
+          padding: 22px 20px; color: #f3f4f6;
+          font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+          box-shadow: 0 24px 48px rgba(0, 0, 0, 0.7);
+        ">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <span style="font-size:16px; font-weight:700; color:#ffffff;">OpenRouter 키 연결</span>
+            <button id="spindle-receipt-close" type="button" style="
+              background:transparent; border:none; color:#9ca3af; font-size:20px; cursor:pointer;
+            ">✕</button>
+          </div>
+          <div style="font-size:12px; color:#9ca3af; line-height:1.5; margin-bottom:14px;">
+            실제 청구 달러와 캐시 토큰을 불러오려면 OpenRouter API 키를 입력하세요. (이 기기 브라우저에만 안전하게 저장됩니다)
+          </div>
+          <input id="spindle-or-key-input" type="password" placeholder="sk-or-v1-..." value="${getSavedApiKey()}" style="
+            width:100%; box-sizing:border-box; background:#121118; border:1px solid #374151;
+            border-radius:10px; padding:11px 12px; color:#fff; font-size:13px; outline:none; margin-bottom:12px;
+          " />
+          <button id="spindle-or-key-save" type="button" style="
+            width:100%; padding:11px 0; border-radius:10px; border:none;
+            background:#8b5cf6; color:#fff; font-size:14px; font-weight:600; cursor:pointer;
+          ">저장하고 내역 불러오기</button>
+        </div>
+      `;
+      document.documentElement.appendChild(modal);
+
+      const close = () => modal.remove();
+      modal.querySelector("#spindle-receipt-close").addEventListener("pointerdown", close);
+      modal.addEventListener("pointerdown", (e) => {
+        if (e.target === modal) close();
+      });
+      modal.querySelector("#spindle-or-key-save").addEventListener("pointerdown", async (e) => {
+        e.stopPropagation();
+        const val = modal.querySelector("#spindle-or-key-input").value.trim();
+        if (!val) return;
+        setSavedApiKey(val);
+        if (onRefresh) await onRefresh();
+      });
+      return;
+    }
+
+    const rate = fxInfo?.rate || DEFAULT_USD_TO_KRW;
+    const isLiveFx = Boolean(fxInfo?.isLive);
+    const krwValue = Math.round(data.usdCost * rate);
     const usdFormatted =
       data.usdCost < 0.0001
         ? `$${data.usdCost.toFixed(6)}`
@@ -205,44 +228,25 @@ export function setup(ctx) {
         ? ` <span style="color:#a78bfa;font-size:12px;">(추론 ${data.reasoningTokens.toLocaleString()})</span>`
         : "";
 
-    const modal = document.createElement("div");
-    modal.id = "spindle-receipt-modal";
-    modal.setAttribute(
-      "style",
-      [
-        "position: fixed !important",
-        "inset: 0 !important",
-        "width: 100vw !important",
-        "height: 100vh !important",
-        "background: rgba(10, 10, 14, 0.78) !important",
-        "backdrop-filter: blur(8px) !important",
-        "z-index: 2147483647 !important",
-        "display: flex !important",
-        "align-items: center !important",
-        "justify-content: center !important",
-        "padding: 20px !important",
-        "box-sizing: border-box !important",
-        "pointer-events: auto !important"
-      ].join(";")
-    );
-
     modal.innerHTML = `
       <div style="
-        width: 100%;
-        max-width: 340px;
-        background: #1b1a22;
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        border-radius: 18px;
-        padding: 22px 20px;
-        color: #f3f4f6;
+        width: 100%; max-width: 340px; background: #1b1a22;
+        border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 18px;
+        padding: 22px 20px; color: #f3f4f6;
         font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
         box-shadow: 0 24px 48px rgba(0, 0, 0, 0.65);
       ">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:18px;">
           <span style="font-size:17px; font-weight:700; color:#ffffff;">청구 내역</span>
-          <button id="spindle-receipt-close" type="button" style="
-            background:transparent; border:none; color:#9ca3af; font-size:20px; cursor:pointer; padding:2px 6px;
-          ">✕</button>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <button id="spindle-receipt-key-edit" type="button" style="
+              background:#262433; border:1px solid #374151; border-radius:8px; color:#9ca3af;
+              font-size:11px; padding:4px 8px; cursor:pointer;
+            ">API 키</button>
+            <button id="spindle-receipt-close" type="button" style="
+              background:transparent; border:none; color:#9ca3af; font-size:20px; cursor:pointer; padding:2px 6px;
+            ">✕</button>
+          </div>
         </div>
 
         <div style="display:flex; flex-direction:column; gap:13px; font-size:14px;">
@@ -277,13 +281,8 @@ export function setup(ctx) {
           </div>
 
           <div style="
-            background:#25232e;
-            border-radius:12px;
-            padding:12px 14px;
-            display:flex;
-            justify-content:space-between;
-            align-items:center;
-            margin-top:2px;
+            background:#25232e; border-radius:12px; padding:12px 14px;
+            display:flex; justify-content:space-between; align-items:center; margin-top:2px;
           ">
             <span style="color:#d1d5db; font-weight:600;">원화 환산</span>
             <span style="font-size:17px; font-weight:700; color:#ffffff;">
@@ -293,7 +292,7 @@ export function setup(ctx) {
         </div>
 
         <div style="margin-top:12px; text-align:right; font-size:11px; color:#6b7280;">
-          ${data.isExact ? "OpenRouter 실제 청구 기준" : "단가 및 글자 수 추정 기준"} · 1$ = ${USD_TO_KRW.toLocaleString()}원
+          ${data.isExact ? "OpenRouter 실제 정산" : "조회 실패 (추정치)"} · ${isLiveFx ? "실시간 환율" : "저장 환율"} 1$ = ${rate.toLocaleString(undefined, { maximumFractionDigits: 1 })}원
         </div>
       </div>
     `;
@@ -305,26 +304,24 @@ export function setup(ctx) {
       e.stopPropagation();
       close();
     });
+    modal.querySelector("#spindle-receipt-key-edit").addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
+      openReceiptModal(null, "SETUP_KEY", onRefresh, fxInfo);
+    });
     modal.addEventListener("pointerdown", (e) => {
       if (e.target === modal) close();
     });
   }
 
-  // 각 메시지 액션 바의 통계 아이콘 오른쪽(휴지통 왼쪽)에 영수증 버튼 삽입
   function injectReceiptButtons() {
-    // 툴바 내 버튼들 탐색
     const toolbars = document.querySelectorAll("div, nav");
     for (const bar of toolbars) {
       if (bar.dataset.spindleReceiptBar === "1") continue;
 
       const buttons = Array.from(bar.children).filter((el) => el.tagName === "BUTTON");
-      // 첫 번째 캡처처럼 복사/수정/숨김/고정/분기/통계/휴지통 등 아이콘 버튼이 5~8개 모인 바 찾기
       if (buttons.length < 5 || buttons.length > 9) continue;
+      if (!buttons.every((btn) => btn.querySelector("svg"))) continue;
 
-      const allHaveSvg = buttons.every((btn) => btn.querySelector("svg"));
-      if (!allHaveSvg) continue;
-
-      // 뒤에서 두 번째(통계 아이콘)와 마지막(휴지통 아이콘) 사이 위치 확인
       const statsBtn = buttons[buttons.length - 2];
       const trashBtn = buttons[buttons.length - 1];
       if (!statsBtn || !trashBtn) continue;
@@ -346,39 +343,60 @@ export function setup(ctx) {
         </svg>
       `;
 
-      receiptBtn.addEventListener("pointerdown", (e) => {
+      receiptBtn.addEventListener("pointerdown", async (e) => {
         e.preventDefault();
         e.stopPropagation();
 
-        // 해당 메시지 블록 본문 텍스트 추출
         const msgContainer =
           bar.closest("[class*='message' i], [data-message-id], article, li") ||
           bar.parentElement?.parentElement;
         const rawText = (msgContainer?.innerText || "").trim();
         const key = makeContentKey(rawText);
 
-        let data = receiptStore[key];
+        const loadAndShow = async () => {
+          if (!getSavedApiKey()) {
+            openReceiptModal(null, "SETUP_KEY", loadAndShow);
+            return;
+          }
 
-        // 기록이 없는 이전 메시지인 경우 텍스트 길이 기반 추정치 생성
-        if (!data) {
-          const estOutput = Math.max(100, Math.round(rawText.length * 0.75));
-          const estInput = 25000;
-          const fallbackModel = "google/gemini-4-argon";
-          data = {
-            model: fallbackModel,
-            promptTokens: estInput,
-            cachedTokens: 0,
-            completionTokens: estOutput,
-            reasoningTokens: 0,
-            usdCost: calculateFallbackCost(fallbackModel, estInput, 0, estOutput),
-            isExact: false
-          };
-        }
+          if (receiptStore[key]) {
+            const fxInfo = await getLiveUsdToKrw();
+            openReceiptModal(receiptStore[key], "READY", loadAndShow, fxInfo);
+            return;
+          }
 
-        openReceiptModal(data);
+          openReceiptModal(null, "LOADING");
+          const [liveData, fxInfo] = await Promise.all([
+            fetchLatestOpenRouterUsage(),
+            getLiveUsdToKrw()
+          ]);
+
+          if (liveData && !liveData.error) {
+            receiptStore[key] = liveData;
+            saveStore();
+            openReceiptModal(liveData, "READY", loadAndShow, fxInfo);
+          } else {
+            const estOutput = Math.max(100, Math.round(rawText.length * 0.75));
+            openReceiptModal(
+              {
+                model: "google/gemini-4-argon",
+                promptTokens: 25000,
+                cachedTokens: 0,
+                completionTokens: estOutput,
+                reasoningTokens: 0,
+                usdCost: (25000 / 1e6) * 4.0 + (estOutput / 1e6) * 20.0,
+                isExact: false
+              },
+              "READY",
+              loadAndShow,
+              fxInfo
+            );
+          }
+        };
+
+        await loadAndShow();
       });
 
-      // 통계 아이콘 오른쪽(휴지통 바로 앞)에 삽입
       bar.insertBefore(receiptBtn, trashBtn);
     }
   }
