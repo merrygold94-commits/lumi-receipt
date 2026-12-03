@@ -1,22 +1,38 @@
 export function setup(ctx) {
   const DEFAULT_USD_TO_KRW = 1325;
   const FX_CACHE_STORAGE = "spindle_fx_usd_krw_v1";
+  const FLEX_MODE_STORAGE = "spindle_receipt_flex_mode_v1";
 
-  // 주요 모델 1M(100만) 토큰당 USD 단가표 (OpenRouter Standard 기준)
+  // 주요 모델 1M(100만) 토큰당 USD Standard 정가표 (Flex 시 0.5배 자동 적용)
   const MODEL_PRICING = [
-    { match: "gemini-4-argon", input: 4.0, output: 20.0, label: "google/gemini-4-argon" },
-    { match: "gemini-4-carbon", input: 4.0, output: 20.0, label: "google/gemini-4-carbon" },
-    { match: "gemini-3.8-flash", input: 0.75, output: 3.75, label: "google/gemini-3.8-flash" },
-    { match: "gemini-3-flash", input: 0.5, output: 3.0, label: "google/gemini-3-flash" },
-    { match: "gemini-3.7-flash", input: 0.5, output: 3.0, label: "google/gemini-3.7-flash" },
-    { match: "gemini-2.5-flash", input: 0.15, output: 0.6, label: "google/gemini-2.5-flash" },
-    { match: "gemini-2.5-pro", input: 1.25, output: 10.0, label: "google/gemini-2.5-pro" },
-    { match: "claude-3.7-sonnet", input: 3.0, output: 15.0, label: "anthropic/claude-3.7-sonnet" },
-    { match: "claude-sonnet-4", input: 3.0, output: 15.0, label: "anthropic/claude-sonnet-4" },
-    { match: "gpt-4o", input: 2.5, output: 10.0, label: "openai/gpt-4o" },
-    { match: "deepseek-r1", input: 0.55, output: 2.19, label: "deepseek/deepseek-r1" },
-    { match: "deepseek-chat", input: 0.27, output: 1.1, label: "deepseek/deepseek-chat" }
+    { match: "gemini-4-argon", input: 4.0, output: 20.0 },
+    { match: "gemini-4-carbon", input: 4.0, output: 20.0 },
+    { match: "gemini-3.8-flash", input: 0.75, output: 3.75 },
+    { match: "gemini-3-flash", input: 0.5, output: 3.0 },
+    { match: "gemini-3.7-flash", input: 0.5, output: 3.0 },
+    { match: "gemini-2.5-flash", input: 0.15, output: 0.6 },
+    { match: "gemini-2.5-pro", input: 1.25, output: 10.0 },
+    { match: "claude-3.7-sonnet", input: 3.0, output: 15.0 },
+    { match: "claude-sonnet-4", input: 3.0, output: 15.0 },
+    { match: "gpt-4o", input: 2.5, output: 10.0 },
+    { match: "deepseek-r1", input: 0.55, output: 2.19 },
+    { match: "deepseek-chat", input: 0.27, output: 1.1 }
   ];
+
+  function isFlexMode() {
+    try {
+      const val = localStorage.getItem(FLEX_MODE_STORAGE);
+      return val === null ? true : val === "1"; // 기본값: Flex 50% 할인 ON
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function setFlexMode(enabled) {
+    try {
+      localStorage.setItem(FLEX_MODE_STORAGE, enabled ? "1" : "0");
+    } catch (_) {}
+  }
 
   // 실시간 USD -> KRW 환율 조회 (1시간 캐시)
   async function getLiveUsdToKrw() {
@@ -54,7 +70,7 @@ export function setup(ctx) {
     return { rate: DEFAULT_USD_TO_KRW, isLive: false };
   }
 
-  // 텍스트 토큰 수 정밀 추정 (한글 0.72, 영문/숫자/기호 0.35 반영)
+  // 텍스트 토큰 수 추정 (한글 0.74, 영문/숫자/기호 0.36)
   function estimateTokens(text) {
     if (!text) return 0;
     let ko = 0;
@@ -67,13 +83,28 @@ export function setup(ctx) {
         other++;
       }
     }
-    return Math.max(1, Math.round(ko * 0.72 + other * 0.35));
+    return Math.max(1, Math.round(ko * 0.74 + other * 0.36));
   }
 
-  // 통계 버튼(📊)을 잠시 열어 루미버스 내부의 실제 모델명과 입력 토큰을 읽어오는 함수
+  function calculateUsdCost(modelName, promptTokens, completionTokens, flexEnabled) {
+    const lower = (modelName || "").toLowerCase();
+    let price = { input: 0.5, output: 3.0 };
+    for (const item of MODEL_PRICING) {
+      if (lower.includes(item.match)) {
+        price = { input: item.input, output: item.output };
+        break;
+      }
+    }
+    const standardCost =
+      (promptTokens / 1_000_000) * price.input +
+      (completionTokens / 1_000_000) * price.output;
+    return flexEnabled ? standardCost * 0.5 : standardCost;
+  }
+
+  // 통계 버튼(📊)에서 실제 모델명과 입력 토큰 추출
   async function readLumiverseStats(statsBtn, msgContainer) {
     const rawText = (msgContainer?.innerText || "").trim();
-    const outputTokens = estimateTokens(rawText);
+    const visibleOutputTokens = estimateTokens(rawText);
 
     let detectedModel = "";
     const pageText = document.body.innerText || "";
@@ -127,30 +158,20 @@ export function setup(ctx) {
 
     if (!detectedModel) {
       const fallbackMatch = pageText.match(modelRegex);
-      detectedModel = fallbackMatch ? fallbackMatch[0] : "google/gemini-3.8-flash";
+      detectedModel = fallbackMatch ? fallbackMatch[0] : "google/gemini-3-flash-preview";
     }
 
     if (!promptTokens || promptTokens < 100) {
-      promptTokens = 22000;
+      promptTokens = 18500;
     }
 
-    // 단가 매칭
-    const lower = detectedModel.toLowerCase();
-    let price = { input: 0.75, output: 3.75 };
-    for (const item of MODEL_PRICING) {
-      if (lower.includes(item.match)) {
-        price = { input: item.input, output: item.output };
-        break;
-      }
-    }
-
-    const usdCost = (promptTokens / 1_000_000) * price.input + (outputTokens / 1_000_000) * price.output;
+    // 기본 추론 토큰 소량 보정 (~10%)
+    const completionTokens = Math.round(visibleOutputTokens * 1.1);
 
     return {
       model: detectedModel,
       promptTokens,
-      completionTokens: outputTokens,
-      usdCost
+      completionTokens
     };
   }
 
@@ -194,13 +215,12 @@ export function setup(ctx) {
       return;
     }
 
+    const flexOn = isFlexMode();
+    const usdCost = calculateUsdCost(data.model, data.promptTokens, data.completionTokens, flexOn);
     const rate = fxInfo?.rate || DEFAULT_USD_TO_KRW;
     const isLiveFx = Boolean(fxInfo?.isLive);
-    const krwValue = Math.round(data.usdCost * rate);
-    const usdFormatted =
-      data.usdCost < 0.0001
-        ? `$${data.usdCost.toFixed(6)}`
-        : `$${data.usdCost.toFixed(4)}`;
+    const krwValue = Math.round(usdCost * rate);
+    const usdFormatted = `$${usdCost.toFixed(5)}`;
 
     modal.innerHTML = `
       <div style="
@@ -212,9 +232,18 @@ export function setup(ctx) {
       ">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:18px;">
           <span style="font-size:17px; font-weight:700; color:#ffffff;">청구 내역</span>
-          <button id="spindle-receipt-close" type="button" style="
-            background:transparent; border:none; color:#9ca3af; font-size:20px; cursor:pointer; padding:2px 6px;
-          ">✕</button>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <button id="spindle-flex-toggle" type="button" style="
+              background:${flexOn ? "rgba(139, 92, 246, 0.25)" : "#262433"};
+              border:1px solid ${flexOn ? "#8b5cf6" : "#374151"};
+              border-radius:8px;
+              color:${flexOn ? "#c4b5fd" : "#9ca3af"};
+              font-size:11px; font-weight:600; padding:4px 8px; cursor:pointer;
+            ">${flexOn ? "Flex 50% 할인" : "정가 기준"}</button>
+            <button id="spindle-receipt-close" type="button" style="
+              background:transparent; border:none; color:#9ca3af; font-size:20px; cursor:pointer; padding:2px 6px;
+            ">✕</button>
+          </div>
         </div>
 
         <div style="display:flex; flex-direction:column; gap:13px; font-size:14px;">
@@ -260,7 +289,7 @@ export function setup(ctx) {
         </div>
 
         <div style="margin-top:12px; text-align:right; font-size:11px; color:#6b7280;">
-          루미버스 통계 기준 · ${isLiveFx ? "실시간 환율" : "기본 환율"} 1$ = ${rate.toLocaleString(undefined, { maximumFractionDigits: 1 })}원
+          ${flexOn ? "OpenRouter Flex(50%) 단가" : "OpenRouter 정가"} · ${isLiveFx ? "실시간 환율" : "기본 환율"} 1$ = ${rate.toLocaleString(undefined, { maximumFractionDigits: 1 })}원
         </div>
       </div>
     `;
@@ -271,6 +300,11 @@ export function setup(ctx) {
     modal.querySelector("#spindle-receipt-close").addEventListener("pointerdown", (e) => {
       e.stopPropagation();
       close();
+    });
+    modal.querySelector("#spindle-flex-toggle").addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
+      setFlexMode(!flexOn);
+      openReceiptModal(data, "READY", fxInfo);
     });
     modal.addEventListener("pointerdown", (e) => {
       if (e.target === modal) close();
