@@ -1,0 +1,9 @@
+{
+  "version": "1.0.0",
+  "name": "Chat Receipt",
+  "identifier": "chat_receipt",
+  "author": "User",
+  "description": "Adds a receipt button next to the message stats icon showing model, tokens, USD, and KRW cost",
+  "permissions": [],
+  "entry_frontend": "index.js"
+}
