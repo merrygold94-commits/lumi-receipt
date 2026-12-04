@@ -394,64 +394,52 @@ export function setup(ctx) {
     });
   }
 
-  // 오직 개별 채팅 메시지 카드의 액션 바에만 매칭되는 컨테이너 탐색
-  function findSingleMessageCard(bar) {
-    // 1. 상단 헤더, 내비게이션, 모달/드로어, 팝업 메뉴 배제
-    if (bar.closest("header, nav, [role='dialog'], [role='menu'], [aria-modal='true']")) {
-      return null;
-    }
-
-    // 2. 화면 맨 위(상단 헤더 영역, y < 56px)에 고정된 바 배제
-    const barRect = bar.getBoundingClientRect();
-    if (barRect.width === 0 || barRect.height === 0 || barRect.top < 54) {
-      return null;
-    }
-
-    // 3. 입력창(textarea)이 포함된 하단 입력 박스 영역 배제
-    let checkEl = bar.parentElement;
-    for (let i = 0; i < 4 && checkEl; i++) {
-      if (checkEl.querySelector("textarea")) return null;
-      checkEl = checkEl.parentElement;
-    }
-
-    // 4. 바의 직계 자식이 모두 텍스트 없는 SVG 아이콘 버튼(5~8개)이어야 함
-    const children = Array.from(bar.children);
-    if (children.length < 5 || children.length > 8) return null;
-    if (!children.every((el) => el.tagName === "BUTTON")) return null;
-    if (!children.every((btn) => Boolean(btn.querySelector("svg")) && (btn.textContent || "").trim().length === 0)) {
-      return null;
-    }
-
-    // 5. 바를 감싼 2~4단계 상위 부모 중 '단 1개의 메시지 본문(<p> 또는 .prose)'을 가진 단일 메시지 카드 탐색
-    let card = bar.parentElement;
-    for (let depth = 0; depth < 4 && card && card !== document.body; depth++) {
-      const paragraphs = card.querySelectorAll("p, .prose");
-      const iconBars = Array.from(card.querySelectorAll("div")).filter((d) => {
-        const btns = Array.from(d.children).filter((c) => c.tagName === "BUTTON");
-        return btns.length >= 5 && btns.length <= 8 && btns.every((b) => b.querySelector("svg") && !(b.textContent || "").trim());
-      });
-
-      // 단일 메시지 카드라면 본문(<p>/.prose)이 1개 이상 있고, 아이콘 액션 바는 정확히 1개만 존재함
-      if (paragraphs.length >= 1 && iconBars.length === 1) {
-        return card;
-      }
-      card = card.parentElement;
-    }
-
-    return null;
-  }
-
   function injectReceiptButtons() {
     const candidates = document.querySelectorAll("div");
     for (const bar of candidates) {
       if (bar.querySelector('.spindle-receipt-btn, button[title="청구 내역(영수증)"]')) continue;
 
-      const msgCard = findSingleMessageCard(bar);
-      if (!msgCard) continue;
+      // 1. 상단 헤더, 내비게이션, 모달/드로어(요약 탭 등), 팝업 메뉴 배제
+      if (bar.closest("header, nav, [role='dialog'], [role='menu'], [aria-modal='true']")) continue;
 
-      const buttons = Array.from(bar.children).filter((el) => el.tagName === "BUTTON");
-      const statsBtn = buttons[buttons.length - 2];
-      const trashBtn = buttons[buttons.length - 1];
+      // 2. 입력창(textarea)이 포함된 하단 입력 박스 영역 배제
+      let hasTextareaParent = false;
+      let p = bar.parentElement;
+      for (let i = 0; i < 4 && p; i++) {
+        if (p.querySelector("textarea")) {
+          hasTextareaParent = true;
+          break;
+        }
+        p = p.parentElement;
+      }
+      if (hasTextareaParent) continue;
+
+      // 3. 직계 자식이 모두 텍스트 없는 SVG 아이콘 버튼(5~8개)이어야 함
+      const children = Array.from(bar.children);
+      if (children.length < 5 || children.length > 8) continue;
+      if (!children.every((el) => el.tagName === "BUTTON")) continue;
+      if (!children.every((btn) => Boolean(btn.querySelector("svg")) && (btn.textContent || "").trim().length === 0)) {
+        continue;
+      }
+
+      // 4. 화면 맨 위 상단 헤더 고정 바(top < 54px) 배제
+      const rect = bar.getBoundingClientRect();
+      if (rect.top > 0 && rect.top < 54) continue;
+
+      // 5. 반드시 대화 본문(<p> 또는 .prose)을 가진 부모 컨테이너 내부의 액션 바여야 함
+      let msgContainer = null;
+      let ancestor = bar.parentElement;
+      for (let depth = 0; depth < 4 && ancestor && ancestor !== document.body; depth++) {
+        if (ancestor.querySelector("p, .prose")) {
+          msgContainer = ancestor;
+          break;
+        }
+        ancestor = ancestor.parentElement;
+      }
+      if (!msgContainer) continue;
+
+      const statsBtn = children[children.length - 2];
+      const trashBtn = children[children.length - 1];
       if (!statsBtn || !trashBtn) continue;
 
       const receiptBtn = document.createElement("button");
@@ -475,7 +463,7 @@ export function setup(ctx) {
 
         openReceiptModal(null, "LOADING");
         const [data, fxInfo] = await Promise.all([
-          readMessageData(statsBtn, msgCard),
+          readMessageData(statsBtn, msgContainer),
           getLiveUsdToKrw()
         ]);
         openReceiptModal(data, "READY", fxInfo);
