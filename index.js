@@ -397,46 +397,35 @@ export function setup(ctx) {
   function injectReceiptButtons() {
     const candidates = document.querySelectorAll("div");
     for (const bar of candidates) {
+      // 이미 이 툴바 안에 영수증 버튼이 있으면 패스
       if (bar.querySelector('.spindle-receipt-btn, button[title="청구 내역(영수증)"]')) continue;
 
-      // 1. 상단 헤더, 내비게이션, 모달/드로어(요약 탭 등), 팝업 메뉴 배제
+      // 1. 상단 헤더, 내비게이션, 사이드 드로어/모달(요약 탭 등), 팝업 메뉴 배제
       if (bar.closest("header, nav, [role='dialog'], [role='menu'], [aria-modal='true']")) continue;
 
-      // 2. 입력창(textarea)이 포함된 하단 입력 박스 영역 배제
-      let hasTextareaParent = false;
-      let p = bar.parentElement;
-      for (let i = 0; i < 4 && p; i++) {
-        if (p.querySelector("textarea")) {
-          hasTextareaParent = true;
-          break;
-        }
-        p = p.parentElement;
-      }
-      if (hasTextareaParent) continue;
-
-      // 3. 직계 자식이 모두 텍스트 없는 SVG 아이콘 버튼(5~8개)이어야 함
+      // 2. 직계 자식이 5개 이상이고, 전부 텍스트 없이 SVG 아이콘만 가진 가로 버튼 줄인지 확인
       const children = Array.from(bar.children);
-      if (children.length < 5 || children.length > 8) continue;
+      if (children.length < 5 || children.length > 12) continue;
       if (!children.every((el) => el.tagName === "BUTTON")) continue;
       if (!children.every((btn) => Boolean(btn.querySelector("svg")) && (btn.textContent || "").trim().length === 0)) {
         continue;
       }
 
-      // 4. 화면 맨 위 상단 헤더 고정 바(top < 54px) 배제
+      // 3. 화면 최상단 고정 헤더 바(top < 54px) 배제
       const rect = bar.getBoundingClientRect();
-      if (rect.top > 0 && rect.top < 54) continue;
+      if (rect.width > 0 && rect.top >= 0 && rect.top < 54) continue;
 
-      // 5. 반드시 대화 본문(<p> 또는 .prose)을 가진 부모 컨테이너 내부의 액션 바여야 함
-      let msgContainer = null;
-      let ancestor = bar.parentElement;
-      for (let depth = 0; depth < 4 && ancestor && ancestor !== document.body; depth++) {
-        if (ancestor.querySelector("p, .prose")) {
-          msgContainer = ancestor;
+      // 4. 입력창(textarea)이 있는 하단 입력 박스/팝업 메뉴 내부 배제
+      let inComposerArea = false;
+      let p = bar.parentElement;
+      for (let i = 0; i < 5 && p && p !== document.body; i++) {
+        if (p.querySelector("textarea")) {
+          inComposerArea = true;
           break;
         }
-        ancestor = ancestor.parentElement;
+        p = p.parentElement;
       }
-      if (!msgContainer) continue;
+      if (inComposerArea) continue;
 
       const statsBtn = children[children.length - 2];
       const trashBtn = children[children.length - 1];
@@ -460,6 +449,10 @@ export function setup(ctx) {
       receiptBtn.addEventListener("click", async (e) => {
         e.preventDefault();
         e.stopPropagation();
+
+        const msgContainer =
+          bar.closest("[data-message-id], article") ||
+          bar.parentElement?.parentElement;
 
         openReceiptModal(null, "LOADING");
         const [data, fxInfo] = await Promise.all([
