@@ -5,7 +5,6 @@ export function setup(ctx) {
     } catch (_) {}
   }
 
-  // 이전 버전에서 남은 모든 영수증 버튼 강제 청소
   function purgeAllReceiptButtons() {
     document.querySelectorAll('.spindle-receipt-btn, button[title="청구 내역(영수증)"]').forEach((el) => {
       el.remove();
@@ -395,51 +394,64 @@ export function setup(ctx) {
     });
   }
 
-  // 개별 대화 턴 카드(예: "#3 · Dec 5, 12:16 AM" 배지가 있는 메시지 블록) 탐색
-  function findTurnCard(bar) {
-    let el = bar.parentElement;
-    // 개별 메시지 카드 높이 범위(너무 큰 전체 채팅 스크롤 영역 배제)
-    for (let i = 0; i < 6 && el && el !== document.body; i++) {
-      if (el.matches("header, nav, [role='dialog'], [role='menu'], [aria-modal='true']")) {
-        return null;
-      }
-      if (el.querySelector("textarea")) return null;
-
-      const txt = el.innerText || "";
-      // 개별 턴 헤더에만 있는 "#숫자 · 시각" 또는 "#숫자" 패턴 확인 (최대 2개까지만 허용해 전체 채팅방 컨테이너 배제)
-      const turnMatches = txt.match(/#\d+\s*·/g);
-      if (turnMatches && turnMatches.length === 1) {
-        return el;
-      }
-      el = el.parentElement;
+  // 오직 개별 채팅 메시지 카드의 액션 바에만 매칭되는 컨테이너 탐색
+  function findSingleMessageCard(bar) {
+    // 1. 상단 헤더, 내비게이션, 모달/드로어, 팝업 메뉴 배제
+    if (bar.closest("header, nav, [role='dialog'], [role='menu'], [aria-modal='true']")) {
+      return null;
     }
+
+    // 2. 화면 맨 위(상단 헤더 영역, y < 56px)에 고정된 바 배제
+    const barRect = bar.getBoundingClientRect();
+    if (barRect.width === 0 || barRect.height === 0 || barRect.top < 54) {
+      return null;
+    }
+
+    // 3. 입력창(textarea)이 포함된 하단 입력 박스 영역 배제
+    let checkEl = bar.parentElement;
+    for (let i = 0; i < 4 && checkEl; i++) {
+      if (checkEl.querySelector("textarea")) return null;
+      checkEl = checkEl.parentElement;
+    }
+
+    // 4. 바의 직계 자식이 모두 텍스트 없는 SVG 아이콘 버튼(5~8개)이어야 함
+    const children = Array.from(bar.children);
+    if (children.length < 5 || children.length > 8) return null;
+    if (!children.every((el) => el.tagName === "BUTTON")) return null;
+    if (!children.every((btn) => Boolean(btn.querySelector("svg")) && (btn.textContent || "").trim().length === 0)) {
+      return null;
+    }
+
+    // 5. 바를 감싼 2~4단계 상위 부모 중 '단 1개의 메시지 본문(<p> 또는 .prose)'을 가진 단일 메시지 카드 탐색
+    let card = bar.parentElement;
+    for (let depth = 0; depth < 4 && card && card !== document.body; depth++) {
+      const paragraphs = card.querySelectorAll("p, .prose");
+      const iconBars = Array.from(card.querySelectorAll("div")).filter((d) => {
+        const btns = Array.from(d.children).filter((c) => c.tagName === "BUTTON");
+        return btns.length >= 5 && btns.length <= 8 && btns.every((b) => b.querySelector("svg") && !(b.textContent || "").trim());
+      });
+
+      // 단일 메시지 카드라면 본문(<p>/.prose)이 1개 이상 있고, 아이콘 액션 바는 정확히 1개만 존재함
+      if (paragraphs.length >= 1 && iconBars.length === 1) {
+        return card;
+      }
+      card = card.parentElement;
+    }
+
     return null;
   }
 
   function injectReceiptButtons() {
     const candidates = document.querySelectorAll("div");
     for (const bar of candidates) {
-      // 이미 이 툴바 안에 영수증 버튼이 있으면 절대 중복 추가하지 않음
       if (bar.querySelector('.spindle-receipt-btn, button[title="청구 내역(영수증)"]')) continue;
 
-      if (bar.closest("header, nav, [role='dialog'], [role='menu'], [aria-modal='true']")) continue;
+      const msgCard = findSingleMessageCard(bar);
+      if (!msgCard) continue;
 
-      const children = Array.from(bar.children);
-      // 메시지 상단/하단 액션 바는 아이콘 전용 버튼 5~9개로 구성됨
-      if (children.length < 5 || children.length > 9) continue;
-      if (!children.every((el) => el.tagName === "BUTTON")) continue;
-
-      const allIconOnly = children.every((btn) => {
-        return Boolean(btn.querySelector("svg")) && (btn.textContent || "").trim().length === 0;
-      });
-      if (!allIconOnly) continue;
-
-      // 반드시 단일 대화 턴 카드(#숫자 · 시각 포함) 내부의 액션 바여야 함
-      const turnCard = findTurnCard(bar);
-      if (!turnCard) continue;
-
-      const statsBtn = children[children.length - 2];
-      const trashBtn = children[children.length - 1];
+      const buttons = Array.from(bar.children).filter((el) => el.tagName === "BUTTON");
+      const statsBtn = buttons[buttons.length - 2];
+      const trashBtn = buttons[buttons.length - 1];
       if (!statsBtn || !trashBtn) continue;
 
       const receiptBtn = document.createElement("button");
@@ -463,7 +475,7 @@ export function setup(ctx) {
 
         openReceiptModal(null, "LOADING");
         const [data, fxInfo] = await Promise.all([
-          readMessageData(statsBtn, turnCard),
+          readMessageData(statsBtn, msgCard),
           getLiveUsdToKrw()
         ]);
         openReceiptModal(data, "READY", fxInfo);
