@@ -1,4 +1,10 @@
 export function setup(ctx) {
+  if (typeof window.__spindleReceiptCleanup === "function") {
+    try {
+      window.__spindleReceiptCleanup();
+    } catch (_) {}
+  }
+
   const DEFAULT_USD_TO_KRW = 1325;
   const FX_CACHE_STORAGE = "spindle_fx_usd_krw_v1";
   const FLEX_MODE_STORAGE = "spindle_receipt_flex_mode_v2";
@@ -22,7 +28,7 @@ export function setup(ctx) {
   function isFlexMode() {
     try {
       const val = localStorage.getItem(FLEX_MODE_STORAGE);
-      return val === null ? true : val === "1"; // 기본값: Flex 50% 할인 ON
+      return val === null ? true : val === "1";
     } catch (_) {
       return true;
     }
@@ -34,7 +40,6 @@ export function setup(ctx) {
     } catch (_) {}
   }
 
-  // 실시간 USD -> KRW 환율 조회 (1시간 캐시)
   async function getLiveUsdToKrw() {
     try {
       const cached = JSON.parse(localStorage.getItem(FX_CACHE_STORAGE) || "null");
@@ -70,7 +75,6 @@ export function setup(ctx) {
     return { rate: DEFAULT_USD_TO_KRW, isLive: false };
   }
 
-  // 실제 OpenRouter 토크나이저 기준 보정 추정 (한글 0.68, 영문/공백/기호 0.33)
   function estimateOutputTokens(text) {
     if (!text) return 0;
     let ko = 0;
@@ -101,7 +105,46 @@ export function setup(ctx) {
     return flexEnabled ? standardCost * 0.5 : standardCost;
   }
 
-  // 통계 버튼(📊)에서 해당 메시지의 실제 모델명과 입력 토큰 추출
+  // 모달이 실제로 DOM에 열리고 텍스트가 채워질 때까지 폴링 대기
+  async function waitForStatsDialog(existingDialogs, timeoutMs = 1200) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const dialogs = Array.from(
+        document.querySelectorAll('[role="dialog"], [aria-modal="true"], [class*="modal" i], [class*="drawer" i]')
+      ).filter((el) => el.id !== "spindle-receipt-modal" && !existingDialogs.has(el));
+
+      for (const dlg of dialogs) {
+        const txt = (dlg.innerText || "").trim();
+        if (txt.length > 15 && (/토큰|token|Chat History|Lumiverse Prompts|openrouter|gemini|claude|gpt|deepseek/i.test(txt))) {
+          return dlg;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 45));
+    }
+    return null;
+  }
+
+  async function closeStatsDialog(dialogEl) {
+    try {
+      if (dialogEl) {
+        const closeBtns = Array.from(dialogEl.querySelectorAll("button")).filter((b) => {
+          const t = (b.textContent || "").trim();
+          const aria = (b.getAttribute("aria-label") || b.title || "").toLowerCase();
+          return t === "✕" || t === "×" || t === "X" || aria.includes("close") || aria.includes("닫기");
+        });
+        if (closeBtns.length > 0) {
+          closeBtns[closeBtns.length - 1].click();
+        }
+      }
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    } catch (_) {}
+
+    const start = Date.now();
+    while (dialogEl && document.body.contains(dialogEl) && Date.now() - start < 400) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+  }
+
   async function readMessageData(statsBtn, msgContainer) {
     let cleanText = "";
     if (msgContainer) {
@@ -110,64 +153,61 @@ export function setup(ctx) {
       cleanText = (clone.innerText || "").trim();
     }
     const baseOutput = estimateOutputTokens(cleanText);
-    const completionTokens = Math.round(baseOutput * 1.05); // 기본 추론 토큰 소량 반영
+    const completionTokens = Math.round(baseOutput * 1.05);
 
     let detectedModel = "";
-    const pageText = document.body.innerText || "";
-    const modelRegex = /(openrouter\s*\/\s*)?([a-z0-9_-]+\/[a-z0-9._-]+|gemini-[0-9.]+-[a-z]+|claude-[a-z0-9.-]+|gpt-[a-z0-9.-]+|deepseek-[a-z0-9.-]+)/i;
-
     let rawPromptTokens = 0;
+    const modelRegex = /(openrouter\s*\/\s*)?([a-z0-9_-]+\/[a-z0-9._-]+|gemini-[0-9.]+-[a-z0-9-]+|claude-[a-z0-9.-]+|gpt-[a-z0-9.-]+|deepseek-[a-z0-9.-]+)/i;
 
     if (statsBtn) {
+      const existingDialogs = new Set(
+        document.querySelectorAll('[role="dialog"], [aria-modal="true"], [class*="modal" i], [class*="drawer" i]')
+      );
+
       const hideStyle = document.createElement("style");
       hideStyle.id = "spindle-temp-hide-stats";
-      hideStyle.textContent = `[role="dialog"], [class*="modal" i], [class*="drawer" i] { opacity: 0 !important; }`;
+      hideStyle.textContent = `[role="dialog"]:not(#spindle-receipt-modal), [aria-modal="true"]:not(#spindle-receipt-modal) { opacity: 0 !important; pointer-events: none !important; }`;
       document.head.appendChild(hideStyle);
 
       try {
         statsBtn.click();
-        await new Promise((r) => setTimeout(r, 180));
+        const dialogEl = await waitForStatsDialog(existingDialogs, 1200);
+        const modalText = dialogEl ? (dialogEl.innerText || "") : "";
 
-        const modalText = document.body.innerText || "";
-        const mMatch = modalText.match(/openrouter\s*\/\s*([^\s\n]+)/i) || modalText.match(modelRegex);
-        if (mMatch) {
-          detectedModel = (mMatch[1] && mMatch[0].includes("openrouter") ? mMatch[1] : mMatch[0]).trim();
-        }
+        if (modalText) {
+          const mMatch = modalText.match(/openrouter\s*\/\s*([^\s\n]+)/i) || modalText.match(modelRegex);
+          if (mMatch) {
+            detectedModel = (mMatch[1] && mMatch[0].toLowerCase().includes("openrouter") ? mMatch[1] : mMatch[0]).trim();
+          }
 
-        const totalMatch = modalText.match(/([\d,]+)\s*토큰\s*\/\s*[\d,]+/);
-        if (totalMatch) {
-          rawPromptTokens = parseInt(totalMatch[1].replace(/,/g, ""), 10) || 0;
-        } else {
-          const histMatch = modalText.match(/Chat History\s*([\d,]+)/i);
-          const sysMatch = modalText.match(/Lumiverse Prompts\s*([\d,]+)/i);
-          const extMatch = modalText.match(/Extensions[^0-9]*([\d,]+)/i);
-          if (histMatch || sysMatch) {
-            rawPromptTokens =
-              (histMatch ? parseInt(histMatch[1].replace(/,/g, ""), 10) : 0) +
-              (sysMatch ? parseInt(sysMatch[1].replace(/,/g, ""), 10) : 0) +
-              (extMatch ? parseInt(extMatch[1].replace(/,/g, ""), 10) : 0);
+          const totalMatch = modalText.match(/([\d,]+)\s*토큰\s*\/\s*[\d,]+/);
+          if (totalMatch) {
+            rawPromptTokens = parseInt(totalMatch[1].replace(/,/g, ""), 10) || 0;
+          } else {
+            const histMatch = modalText.match(/Chat History\s*([\d,]+)/i);
+            const sysMatch = modalText.match(/Lumiverse Prompts\s*([\d,]+)/i);
+            const extMatch = modalText.match(/Extensions[^0-9]*([\d,]+)/i);
+            if (histMatch || sysMatch) {
+              rawPromptTokens =
+                (histMatch ? parseInt(histMatch[1].replace(/,/g, ""), 10) : 0) +
+                (sysMatch ? parseInt(sysMatch[1].replace(/,/g, ""), 10) : 0) +
+                (extMatch ? parseInt(extMatch[1].replace(/,/g, ""), 10) : 0);
+            }
           }
         }
 
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-        const closeBtns = Array.from(document.querySelectorAll("button")).filter(
-          (b) => b.textContent.trim() === "✕" || b.textContent.trim() === "×" || b.getAttribute("aria-label")?.toLowerCase().includes("close")
-        );
-        if (closeBtns.length > 0) {
-          closeBtns[closeBtns.length - 1].click();
-        }
+        await closeStatsDialog(dialogEl);
       } catch (_) {}
 
-      await new Promise((r) => setTimeout(r, 60));
       hideStyle.remove();
     }
 
     if (!detectedModel) {
-      const fallbackMatch = pageText.match(modelRegex);
-      detectedModel = fallbackMatch ? fallbackMatch[0] : "google/gemini-4-argon";
+      const headerEl = document.querySelector("header");
+      const headerMatch = headerEl ? (headerEl.innerText || "").match(modelRegex) : null;
+      detectedModel = headerMatch ? headerMatch[0] : "google/gemini-4-argon";
     }
 
-    // 루미버스 내부 통계 수치와 OpenRouter 실제 정산 토큰 간 차이(~4.2%) 보정
     const promptTokens = rawPromptTokens > 100 ? Math.round(rawPromptTokens * 0.958) : 22000;
 
     return {
@@ -346,15 +386,49 @@ export function setup(ctx) {
     });
   }
 
+  // 오직 실제 채팅 메시지(턴) 하단 액션 바에만 영수증 버튼 삽입
+  function isValidMessageToolbar(bar) {
+    // 1. 상단 헤더, 모달/드로어, 메뉴 팝업, 입력창 영역 배제
+    if (bar.closest("header, [role='dialog'], [role='menu'], [aria-modal='true'], form")) {
+      return false;
+    }
+
+    // 2. 입력창(textarea)을 감싸고 있는 하단 입력 박스 내부 배제
+    let parent = bar.parentElement;
+    for (let i = 0; i < 4 && parent; i++) {
+      if (parent.querySelector("textarea")) return false;
+      parent = parent.parentElement;
+    }
+
+    // 3. 직계 자식이 모두 아이콘 전용 버튼(텍스트 없이 SVG만 있음)이어야 함
+    // (드롭다운 메뉴처럼 '새 채팅', '작가 노트' 등 텍스트 라벨이 있는 버튼 제외)
+    const children = Array.from(bar.children);
+    if (children.length < 4 || children.length > 9) return false;
+    if (!children.every((el) => el.tagName === "BUTTON")) return false;
+
+    const allIconOnly = children.every((btn) => {
+      const hasSvg = Boolean(btn.querySelector("svg"));
+      const txt = (btn.textContent || "").trim();
+      return hasSvg && txt.length === 0;
+    });
+    if (!allIconOnly) return false;
+
+    // 4. 반드시 실제 채팅 메시지 컨테이너([data-message-id] 또는 본문 텍스트가 있는 메시지 블록) 내부에 있어야 함
+    const msgBlock = bar.closest("[data-message-id], [class*='message' i], article");
+    if (!msgBlock) return false;
+
+    // 메시지 블록 안에 실제 대화 본문(<p> 또는 마크다운 컨테이너)이 존재하는지 확인
+    const hasMessageBody = Boolean(msgBlock.querySelector("p, .prose, [class*='markdown' i], [class*='content' i]"));
+    return hasMessageBody;
+  }
+
   function injectReceiptButtons() {
     const toolbars = document.querySelectorAll("div, nav");
     for (const bar of toolbars) {
       if (bar.dataset.spindleReceiptBar === "1") continue;
+      if (!isValidMessageToolbar(bar)) continue;
 
       const buttons = Array.from(bar.children).filter((el) => el.tagName === "BUTTON");
-      if (buttons.length < 5 || buttons.length > 9) continue;
-      if (!buttons.every((btn) => btn.querySelector("svg"))) continue;
-
       const statsBtn = buttons[buttons.length - 2];
       const trashBtn = buttons[buttons.length - 1];
       if (!statsBtn || !trashBtn) continue;
@@ -363,8 +437,8 @@ export function setup(ctx) {
 
       const receiptBtn = document.createElement("button");
       receiptBtn.type = "button";
+      receiptBtn.className = `${statsBtn.className} spindle-receipt-btn`;
       receiptBtn.title = "청구 내역(영수증)";
-      receiptBtn.className = statsBtn.className;
       receiptBtn.style.cssText = statsBtn.style.cssText;
       receiptBtn.innerHTML = `
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"
@@ -381,7 +455,7 @@ export function setup(ctx) {
         e.stopPropagation();
 
         const msgContainer =
-          bar.closest("[class*='message' i], [data-message-id], article, li") ||
+          bar.closest("[data-message-id], [class*='message' i], article") ||
           bar.parentElement?.parentElement;
 
         openReceiptModal(null, "LOADING");
@@ -404,4 +478,19 @@ export function setup(ctx) {
 
   injectReceiptButtons();
   observer.observe(document.body, { childList: true, subtree: true });
+
+  const cleanup = () => {
+    observer.disconnect();
+    clearTimeout(timer);
+    document.querySelectorAll(".spindle-receipt-btn").forEach((el) => el.remove());
+    document.querySelectorAll("[data-spindle-receipt-bar]").forEach((el) => {
+      delete el.dataset.spindleReceiptBar;
+    });
+    document.getElementById("spindle-receipt-modal")?.remove();
+  };
+
+  window.__spindleReceiptCleanup = cleanup;
+  if (typeof ctx?.onTeardown === "function") {
+    ctx.onTeardown(cleanup);
+  }
 }
