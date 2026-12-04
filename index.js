@@ -9,6 +9,9 @@ export function setup(ctx) {
     document.querySelectorAll('.spindle-receipt-btn, button[title="청구 내역(영수증)"]').forEach((el) => {
       el.remove();
     });
+    document.querySelectorAll("[data-spindle-receipt-bar]").forEach((el) => {
+      delete el.dataset.spindleReceiptBar;
+    });
   }
   purgeAllReceiptButtons();
 
@@ -392,88 +395,72 @@ export function setup(ctx) {
   }
 
   function injectReceiptButtons() {
-    // 1. 메시지 내 본문(<p>)을 기준으로 각 메시지 카드의 액션 버튼 줄을 찾음
-    const paragraphs = document.querySelectorAll("p");
-    const processedBars = new Set();
+    // 원본과 동일하게 div, nav에서 버튼 5~11개 가로줄을 탐색하되, 3가지 이상한 위치만 정확히 차단
+    const toolbars = document.querySelectorAll("div, nav");
+    for (const bar of toolbars) {
+      // 이미 영수증 버튼이 있으면 절대 중복 추가 안 함
+      if (bar.querySelector('.spindle-receipt-btn, button[title="청구 내역(영수증)"]')) continue;
 
-    for (const pEl of paragraphs) {
-      // 모달/드로어(요약 탭, 설정창 등), 입력창 내부 본문은 제외
-      if (pEl.closest("[role='dialog'], [aria-modal='true'], [role='menu'], header, nav, textarea")) {
-        continue;
-      }
+      const buttons = Array.from(bar.children).filter((el) => el.tagName === "BUTTON");
+      if (buttons.length < 5 || buttons.length > 11) continue;
+      if (!buttons.every((btn) => Boolean(btn.querySelector("svg")))) continue;
 
-      // pEl에서 1~4단계 위로 올라가며 아이콘 버튼들이 모여 있는 액션 바 탐색
-      let card = pEl.parentElement;
-      for (let depth = 0; depth < 4 && card && card !== document.body; depth++) {
-        // 카드 안에 textarea가 있으면 입력창 영역이므로 중단
-        if (card.querySelector("textarea")) break;
+      // 차단 1: 버튼 안에 텍스트가 있는 경우 (하단 팝업 메뉴 '새 채팅', '작가 노트' 등)
+      if (buttons.some((btn) => (btn.textContent || "").trim().length > 0)) continue;
 
-        // 카드 내부의 모든 아이콘 전용 버튼(텍스트 없이 svg만 있음) 수집
-        const iconBtns = Array.from(card.querySelectorAll("button")).filter((btn) => {
-          if (btn.classList.contains("spindle-receipt-btn")) return false;
-          if (!btn.querySelector("svg")) return false;
-          if ((btn.textContent || "").trim().length > 0) return false;
-          const r = btn.getBoundingClientRect();
-          // 화면 최상단 고정 헤더(y < 52) 버튼 제외
-          if (r.width > 0 && r.top < 52) return false;
-          return true;
-        });
+      // 차단 2: 화면 최상단 고정 헤더(y < 54px) 및 하단 입력창(textarea 인접)
+      const rect = bar.getBoundingClientRect();
+      if (rect.width > 0 && rect.top >= 0 && rect.top < 54) continue;
+      if (bar.closest("header")) continue;
+      if (bar.parentElement?.querySelector("textarea") || bar.parentElement?.parentElement?.querySelector("textarea")) continue;
 
-        // 메시지 턴 액션 바는 최소 4개 이상의 아이콘 버튼이 같은 가로 높이(y좌표 오차 8px 이내)에 나란히 배치됨
-        if (iconBtns.length >= 4 && iconBtns.length <= 14) {
-          const trashBtn = iconBtns[iconBtns.length - 1];
-          const statsBtn = iconBtns[iconBtns.length - 2];
-          const bar = trashBtn.parentElement;
+      // 차단 3: 요약 탭 / 설정창 등 사이드 드로어 모달 내부
+      const dlg = bar.closest("[role='dialog'], [aria-modal='true']");
+      if (dlg && /요약|Loom summary|설정|테마|확장/.test(dlg.innerText || "")) continue;
 
-          if (bar && !processedBars.has(bar)) {
-            processedBars.add(bar);
+      const statsBtn = buttons[buttons.length - 2];
+      const trashBtn = buttons[buttons.length - 1];
+      if (!statsBtn || !trashBtn) continue;
 
-            // 이미 이 바(또는 바로 인접 래퍼)에 영수증 버튼이 있으면 중복 삽입 방지
-            if (bar.querySelector(".spindle-receipt-btn") || bar.parentElement?.querySelector(".spindle-receipt-btn")) {
-              break;
-            }
+      const receiptBtn = document.createElement("button");
+      receiptBtn.type = "button";
+      receiptBtn.className = `${statsBtn.className} spindle-receipt-btn`;
+      receiptBtn.title = "청구 내역(영수증)";
+      receiptBtn.style.cssText = statsBtn.style.cssText;
+      receiptBtn.innerHTML = `
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"
+             fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/>
+          <path d="M8 7h8"/>
+          <path d="M8 11h8"/>
+          <path d="M8 15h5"/>
+        </svg>
+      `;
 
-            const receiptBtn = document.createElement("button");
-            receiptBtn.type = "button";
-            receiptBtn.className = `${statsBtn.className} spindle-receipt-btn`;
-            receiptBtn.title = "청구 내역(영수증)";
-            receiptBtn.style.cssText = statsBtn.style.cssText;
-            receiptBtn.innerHTML = `
-              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"
-                   fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/>
-                <path d="M8 7h8"/>
-                <path d="M8 11h8"/>
-                <path d="M8 15h5"/>
-              </svg>
-            `;
+      receiptBtn.addEventListener("click", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
 
-            const targetCard = card;
-            receiptBtn.addEventListener("click", async (e) => {
-              e.preventDefault();
-              e.stopPropagation();
+        const msgContainer =
+          bar.closest("[class*='message' i], [data-message-id], article, li") ||
+          bar.parentElement?.parentElement;
 
-              openReceiptModal(null, "LOADING");
-              const [data, fxInfo] = await Promise.all([
-                readMessageData(statsBtn, targetCard),
-                getLiveUsdToKrw()
-              ]);
-              openReceiptModal(data, "READY", fxInfo);
-            });
+        openReceiptModal(null, "LOADING");
+        const [data, fxInfo] = await Promise.all([
+          readMessageData(statsBtn, msgContainer),
+          getLiveUsdToKrw()
+        ]);
+        openReceiptModal(data, "READY", fxInfo);
+      });
 
-            bar.insertBefore(receiptBtn, trashBtn);
-          }
-          break;
-        }
-        card = card.parentElement;
-      }
+      bar.insertBefore(receiptBtn, trashBtn);
     }
   }
 
   let timer = null;
   const observer = new MutationObserver(() => {
     clearTimeout(timer);
-    timer = setTimeout(injectReceiptButtons, 150);
+    timer = setTimeout(injectReceiptButtons, 200);
   });
 
   injectReceiptButtons();
