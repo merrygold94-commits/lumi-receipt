@@ -5,11 +5,21 @@ export function setup(ctx) {
     } catch (_) {}
   }
 
+  // 이전 버전에서 남은 모든 영수증 버튼 강제 청소
+  function purgeAllReceiptButtons() {
+    document.querySelectorAll('.spindle-receipt-btn, button[title="청구 내역(영수증)"]').forEach((el) => {
+      el.remove();
+    });
+    document.querySelectorAll("[data-spindle-receipt-bar]").forEach((el) => {
+      delete el.dataset.spindleReceiptBar;
+    });
+  }
+  purgeAllReceiptButtons();
+
   const DEFAULT_USD_TO_KRW = 1325;
   const FX_CACHE_STORAGE = "spindle_fx_usd_krw_v1";
   const FLEX_MODE_STORAGE = "spindle_receipt_flex_mode_v2";
 
-  // 주요 모델 1M(100만) 토큰당 USD Standard 정가표 (Flex 시 0.5배 자동 적용)
   const MODEL_PRICING = [
     { match: "gemini-4-argon", input: 4.0, output: 20.0 },
     { match: "gemini-4-carbon", input: 4.0, output: 20.0 },
@@ -105,7 +115,6 @@ export function setup(ctx) {
     return flexEnabled ? standardCost * 0.5 : standardCost;
   }
 
-  // 모달이 실제로 DOM에 열리고 텍스트가 채워질 때까지 폴링 대기
   async function waitForStatsDialog(existingDialogs, timeoutMs = 1200) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
@@ -115,7 +124,7 @@ export function setup(ctx) {
 
       for (const dlg of dialogs) {
         const txt = (dlg.innerText || "").trim();
-        if (txt.length > 15 && (/토큰|token|Chat History|Lumiverse Prompts|openrouter|gemini|claude|gpt|deepseek/i.test(txt))) {
+        if (txt.length > 15 && /토큰|token|Chat History|Lumiverse Prompts|openrouter|gemini|claude|gpt|deepseek/i.test(txt)) {
           return dlg;
         }
       }
@@ -386,54 +395,52 @@ export function setup(ctx) {
     });
   }
 
-  // 오직 실제 채팅 메시지(턴) 하단 액션 바에만 영수증 버튼 삽입
-  function isValidMessageToolbar(bar) {
-    // 1. 상단 헤더, 모달/드로어, 메뉴 팝업, 입력창 영역 배제
-    if (bar.closest("header, [role='dialog'], [role='menu'], [aria-modal='true'], form")) {
-      return false;
+  // 개별 대화 턴 카드(예: "#3 · Dec 5, 12:16 AM" 배지가 있는 메시지 블록) 탐색
+  function findTurnCard(bar) {
+    let el = bar.parentElement;
+    // 개별 메시지 카드 높이 범위(너무 큰 전체 채팅 스크롤 영역 배제)
+    for (let i = 0; i < 6 && el && el !== document.body; i++) {
+      if (el.matches("header, nav, [role='dialog'], [role='menu'], [aria-modal='true']")) {
+        return null;
+      }
+      if (el.querySelector("textarea")) return null;
+
+      const txt = el.innerText || "";
+      // 개별 턴 헤더에만 있는 "#숫자 · 시각" 또는 "#숫자" 패턴 확인 (최대 2개까지만 허용해 전체 채팅방 컨테이너 배제)
+      const turnMatches = txt.match(/#\d+\s*·/g);
+      if (turnMatches && turnMatches.length === 1) {
+        return el;
+      }
+      el = el.parentElement;
     }
-
-    // 2. 입력창(textarea)을 감싸고 있는 하단 입력 박스 내부 배제
-    let parent = bar.parentElement;
-    for (let i = 0; i < 4 && parent; i++) {
-      if (parent.querySelector("textarea")) return false;
-      parent = parent.parentElement;
-    }
-
-    // 3. 직계 자식이 모두 아이콘 전용 버튼(텍스트 없이 SVG만 있음)이어야 함
-    // (드롭다운 메뉴처럼 '새 채팅', '작가 노트' 등 텍스트 라벨이 있는 버튼 제외)
-    const children = Array.from(bar.children);
-    if (children.length < 4 || children.length > 9) return false;
-    if (!children.every((el) => el.tagName === "BUTTON")) return false;
-
-    const allIconOnly = children.every((btn) => {
-      const hasSvg = Boolean(btn.querySelector("svg"));
-      const txt = (btn.textContent || "").trim();
-      return hasSvg && txt.length === 0;
-    });
-    if (!allIconOnly) return false;
-
-    // 4. 반드시 실제 채팅 메시지 컨테이너([data-message-id] 또는 본문 텍스트가 있는 메시지 블록) 내부에 있어야 함
-    const msgBlock = bar.closest("[data-message-id], [class*='message' i], article");
-    if (!msgBlock) return false;
-
-    // 메시지 블록 안에 실제 대화 본문(<p> 또는 마크다운 컨테이너)이 존재하는지 확인
-    const hasMessageBody = Boolean(msgBlock.querySelector("p, .prose, [class*='markdown' i], [class*='content' i]"));
-    return hasMessageBody;
+    return null;
   }
 
   function injectReceiptButtons() {
-    const toolbars = document.querySelectorAll("div, nav");
-    for (const bar of toolbars) {
-      if (bar.dataset.spindleReceiptBar === "1") continue;
-      if (!isValidMessageToolbar(bar)) continue;
+    const candidates = document.querySelectorAll("div");
+    for (const bar of candidates) {
+      // 이미 이 툴바 안에 영수증 버튼이 있으면 절대 중복 추가하지 않음
+      if (bar.querySelector('.spindle-receipt-btn, button[title="청구 내역(영수증)"]')) continue;
 
-      const buttons = Array.from(bar.children).filter((el) => el.tagName === "BUTTON");
-      const statsBtn = buttons[buttons.length - 2];
-      const trashBtn = buttons[buttons.length - 1];
+      if (bar.closest("header, nav, [role='dialog'], [role='menu'], [aria-modal='true']")) continue;
+
+      const children = Array.from(bar.children);
+      // 메시지 상단/하단 액션 바는 아이콘 전용 버튼 5~9개로 구성됨
+      if (children.length < 5 || children.length > 9) continue;
+      if (!children.every((el) => el.tagName === "BUTTON")) continue;
+
+      const allIconOnly = children.every((btn) => {
+        return Boolean(btn.querySelector("svg")) && (btn.textContent || "").trim().length === 0;
+      });
+      if (!allIconOnly) continue;
+
+      // 반드시 단일 대화 턴 카드(#숫자 · 시각 포함) 내부의 액션 바여야 함
+      const turnCard = findTurnCard(bar);
+      if (!turnCard) continue;
+
+      const statsBtn = children[children.length - 2];
+      const trashBtn = children[children.length - 1];
       if (!statsBtn || !trashBtn) continue;
-
-      bar.dataset.spindleReceiptBar = "1";
 
       const receiptBtn = document.createElement("button");
       receiptBtn.type = "button";
@@ -454,13 +461,9 @@ export function setup(ctx) {
         e.preventDefault();
         e.stopPropagation();
 
-        const msgContainer =
-          bar.closest("[data-message-id], [class*='message' i], article") ||
-          bar.parentElement?.parentElement;
-
         openReceiptModal(null, "LOADING");
         const [data, fxInfo] = await Promise.all([
-          readMessageData(statsBtn, msgContainer),
+          readMessageData(statsBtn, turnCard),
           getLiveUsdToKrw()
         ]);
         openReceiptModal(data, "READY", fxInfo);
@@ -482,10 +485,7 @@ export function setup(ctx) {
   const cleanup = () => {
     observer.disconnect();
     clearTimeout(timer);
-    document.querySelectorAll(".spindle-receipt-btn").forEach((el) => el.remove());
-    document.querySelectorAll("[data-spindle-receipt-bar]").forEach((el) => {
-      delete el.dataset.spindleReceiptBar;
-    });
+    purgeAllReceiptButtons();
     document.getElementById("spindle-receipt-modal")?.remove();
   };
 
