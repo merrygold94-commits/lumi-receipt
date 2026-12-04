@@ -9,9 +9,6 @@ export function setup(ctx) {
     document.querySelectorAll('.spindle-receipt-btn, button[title="청구 내역(영수증)"]').forEach((el) => {
       el.remove();
     });
-    document.querySelectorAll("[data-spindle-receipt-bar]").forEach((el) => {
-      delete el.dataset.spindleReceiptBar;
-    });
   }
   purgeAllReceiptButtons();
 
@@ -394,38 +391,49 @@ export function setup(ctx) {
     });
   }
 
+  function isExcludedContainer(bar) {
+    // 1. 상단 헤더, 내비게이션, 팝업 메뉴 제외
+    if (bar.closest("header, nav, [role='menu'], [aria-haspopup='menu']")) return true;
+
+    // 2. 요약 탭/설정 모달 등 사이드 드로어 내부 제외 (단, 전체 앱 루트가 dialog가 아닌 경우만)
+    const dlg = bar.closest("[role='dialog'], [aria-modal='true']");
+    if (dlg) {
+      const dlgText = dlg.innerText || "";
+      if (/요약 텍스트|Loom summary|설정 검색|테마 편집기|새 채팅|기억 재컴파일/.test(dlgText)) {
+        return true;
+      }
+    }
+
+    // 3. 입력창(textarea) 바로 위/아래의 입력 툴바 제외
+    let p = bar.parentElement;
+    for (let i = 0; i < 3 && p && p !== document.body; i++) {
+      if (p.querySelector("textarea")) return true;
+      p = p.parentElement;
+    }
+
+    // 4. 화면 맨 위 고정 헤더 위치(y < 52px) 제외
+    const rect = bar.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0 && rect.top < 52) return true;
+
+    // 5. '새 채팅', '작가 노트' 등 메뉴 텍스트가 포함된 드롭다운 바 제외
+    const barText = (bar.innerText || "").trim();
+    if (barText.length > 0) return true;
+
+    return false;
+  }
+
   function injectReceiptButtons() {
     const candidates = document.querySelectorAll("div");
     for (const bar of candidates) {
-      // 이미 이 툴바 안에 영수증 버튼이 있으면 패스
+      // 이미 영수증 버튼이 들어있으면 중복 삽입 차단
       if (bar.querySelector('.spindle-receipt-btn, button[title="청구 내역(영수증)"]')) continue;
 
-      // 1. 상단 헤더, 내비게이션, 사이드 드로어/모달(요약 탭 등), 팝업 메뉴 배제
-      if (bar.closest("header, nav, [role='dialog'], [role='menu'], [aria-modal='true']")) continue;
-
-      // 2. 직계 자식이 5개 이상이고, 전부 텍스트 없이 SVG 아이콘만 가진 가로 버튼 줄인지 확인
       const children = Array.from(bar.children);
       if (children.length < 5 || children.length > 12) continue;
       if (!children.every((el) => el.tagName === "BUTTON")) continue;
-      if (!children.every((btn) => Boolean(btn.querySelector("svg")) && (btn.textContent || "").trim().length === 0)) {
-        continue;
-      }
+      if (!children.every((btn) => Boolean(btn.querySelector("svg")))) continue;
 
-      // 3. 화면 최상단 고정 헤더 바(top < 54px) 배제
-      const rect = bar.getBoundingClientRect();
-      if (rect.width > 0 && rect.top >= 0 && rect.top < 54) continue;
-
-      // 4. 입력창(textarea)이 있는 하단 입력 박스/팝업 메뉴 내부 배제
-      let inComposerArea = false;
-      let p = bar.parentElement;
-      for (let i = 0; i < 5 && p && p !== document.body; i++) {
-        if (p.querySelector("textarea")) {
-          inComposerArea = true;
-          break;
-        }
-        p = p.parentElement;
-      }
-      if (inComposerArea) continue;
+      if (isExcludedContainer(bar)) continue;
 
       const statsBtn = children[children.length - 2];
       const trashBtn = children[children.length - 1];
@@ -450,9 +458,12 @@ export function setup(ctx) {
         e.preventDefault();
         e.stopPropagation();
 
-        const msgContainer =
-          bar.closest("[data-message-id], article") ||
-          bar.parentElement?.parentElement;
+        // 현재 버튼이 속한 개별 메시지 카드 컨테이너 탐색
+        let msgContainer = bar.parentElement;
+        for (let i = 0; i < 4 && msgContainer && msgContainer !== document.body; i++) {
+          if (msgContainer.querySelector("p, .prose")) break;
+          msgContainer = msgContainer.parentElement;
+        }
 
         openReceiptModal(null, "LOADING");
         const [data, fxInfo] = await Promise.all([
@@ -469,15 +480,17 @@ export function setup(ctx) {
   let timer = null;
   const observer = new MutationObserver(() => {
     clearTimeout(timer);
-    timer = setTimeout(injectReceiptButtons, 200);
+    timer = setTimeout(injectReceiptButtons, 150);
   });
 
   injectReceiptButtons();
+  const intervalId = setInterval(injectReceiptButtons, 1500);
   observer.observe(document.body, { childList: true, subtree: true });
 
   const cleanup = () => {
     observer.disconnect();
     clearTimeout(timer);
+    clearInterval(intervalId);
     purgeAllReceiptButtons();
     document.getElementById("spindle-receipt-modal")?.remove();
   };
